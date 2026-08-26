@@ -1,0 +1,64 @@
+---
+title: "Consumer Groups & Rebalancing"
+category: "delivery-and-consistency"
+order: 2
+summary: "When a consumer group's membership changes, Kafka has to reassign partitions — how disruptive that is depends entirely on the assignment strategy."
+tags: ["consumer-groups", "rebalancing", "sticky-assignor", "static-membership"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import RebalanceDiagram from "../../components/diagrams/RebalanceDiagram.tsx";
+
+Every consumer group has a **group coordinator** (a broker) that tracks membership and triggers a
+**rebalance** — a reassignment of partitions to consumers — whenever that membership changes: a
+consumer joins, leaves, crashes, or is judged dead by a missed heartbeat. During a rebalance,
+Kafka pauses partition consumption for the group while a new assignment is computed and handed
+out, so how a rebalance is done directly affects how long processing stalls.
+
+<FigurePanel number={6} caption="Partition ownership before and after a consumer joins">
+  <RebalanceDiagram client:visible />
+</FigurePanel>
+
+## Eager vs. cooperative-sticky assignment
+
+The original **eager** rebalance protocol revokes every partition from every consumer first, then
+reassigns all of them from scratch — simple to reason about, but it means the entire group stops
+processing during every single rebalance, even a routine one triggered by a deploy. The
+**cooperative-sticky** assignor (the modern default) instead computes the new assignment,
+identifies which partitions actually need to move, and only revokes those — consumers that keep
+their partitions never stop processing at all.
+
+```properties
+# Consumer config: use the incremental, minimal-disruption rebalance protocol
+partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor
+```
+
+<Callout variant="definition" title="Sticky means minimal movement, not zero movement">
+"Sticky" describes the goal of the assignment algorithm — prefer keeping a consumer's existing
+partitions where possible — not a guarantee that nothing moves. Adding or removing a consumer
+still changes the ideal balanced assignment; sticky just avoids reshuffling partitions that don't
+need to move to reach it.
+</Callout>
+
+## Static membership avoids rebalancing altogether for restarts
+
+By default, a consumer that restarts (a rolling deploy, a pod reschedule) looks like a leave
+followed by a join — two rebalances for what's really the same instance. Setting a stable
+`group.instance.id` enables **static membership**: the coordinator recognizes the returning
+consumer as the same member and skips triggering a rebalance for it, as long as it comes back
+within `session.timeout.ms`.
+
+<Callout variant="warning" title="Long-running rebalances are a common production pain point">
+A `poll()` loop that takes too long between calls (heavy per-record processing without adjusting
+`max.poll.interval.ms`) looks like a dead consumer to the coordinator and triggers a rebalance —
+which then disrupts every other consumer in the group, not just the slow one. This is one of the
+more common causes of intermittent, hard-to-diagnose latency spikes in Kafka consumer
+applications.
+</Callout>
+
+<Callout variant="example" title="Watching it happen">
+`kafka-consumer-groups.sh --describe --group <name>` shows current partition assignment and
+consumer lag per partition — the first place to look when a group seems to be rebalancing more
+than expected.
+</Callout>

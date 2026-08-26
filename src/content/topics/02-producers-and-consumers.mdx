@@ -1,0 +1,64 @@
+---
+title: "Producers & Consumers"
+category: "fundamentals"
+order: 2
+summary: "How records get written to and read from a topic — and why a consumer group is Kafka's unit of parallel processing."
+tags: ["producers", "consumers", "consumer-groups", "poll"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import ProducerConsumerDiagram from "../../components/diagrams/ProducerConsumerDiagram.tsx";
+
+**Producers** are clients that publish records to a topic; **consumers** are clients that
+subscribe to a topic and read its records back. Neither talks to the other directly — both only
+ever talk to the log. A producer picks (or lets Kafka pick) a partition for each record and
+appends it; a consumer tracks an offset per partition and calls `poll()` in a loop to pull the
+next batch of records after it.
+
+<FigurePanel number={2} caption="A consumer group's partitions scale with its consumer count">
+  <ProducerConsumerDiagram client:visible />
+</FigurePanel>
+
+## Consumer groups
+
+Consumers don't read alone — they join a **consumer group**, identified by a `group.id`. Kafka
+guarantees that within one group, each partition is assigned to exactly one consumer at a time,
+so the group as a whole processes every record exactly once *per group*, split across its members.
+This is Kafka's built-in load balancing: to process a topic faster, add more consumers to the
+group (up to one per partition), and Kafka's group coordinator handles reassigning partitions.
+
+```python
+from kafka import KafkaConsumer
+
+consumer = KafkaConsumer(
+    "orders",
+    group_id="billing-service",
+    bootstrap_servers="broker1:9092",
+)
+for record in consumer:
+    process(record.value)
+    # offset auto-committed periodically, or commit manually for more control
+```
+
+<Callout variant="definition" title="Multiple groups read independently">
+Two different consumer groups reading the same topic don't affect each other at all — each group
+maintains its own offsets and gets its own full copy of the stream. This is what makes Kafka a
+publish/subscribe system rather than a queue: `billing-service` and `analytics-service` can both
+consume every order, each at their own pace.
+</Callout>
+
+<Callout variant="warning" title="Partitions cap your group's parallelism">
+A partition is only ever read by one consumer within a group at a time — you can't split a single
+partition's work across two consumers. If a topic has 6 partitions, a 6-consumer group is maximally
+parallel; a 7th consumer in that group will sit permanently idle. Partition count has to be chosen
+with peak consumer parallelism in mind, and it's expensive to increase later without breaking
+key-based ordering (see [Partitioning & Ordering](../partitioning-and-ordering/)).
+</Callout>
+
+<Callout variant="example" title="Producers choose durability with acks">
+A producer's `acks` setting controls how many replicas must confirm a write before it's considered
+successful — `acks=0` (fire and forget), `acks=1` (leader only), or `acks=all` (the full in-sync
+replica set). See [Brokers & Replication](../brokers-and-replication/) for what's actually
+happening on the broker side of that setting.
+</Callout>

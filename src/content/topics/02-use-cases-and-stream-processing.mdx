@@ -1,0 +1,83 @@
+---
+title: "Use Cases & Stream Processing"
+category: "scaling-and-operations"
+order: 2
+summary: "What Kafka is actually used for in practice — decoupling services, aggregating logs and metrics, capturing database changes, and processing streams in place."
+tags: ["use-cases", "cdc", "event-sourcing", "kafka-streams", "ksqldb"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import DecouplingDiagram from "../../components/diagrams/DecouplingDiagram.tsx";
+
+Everything in the earlier topics — the log, partitions, replication, delivery semantics — is
+infrastructure in service of one recurring problem: getting data from where it happens to
+everywhere it's needed, reliably and without every producer and consumer having to know about each
+other. That's the thread connecting Kafka's most common real-world uses.
+
+<FigurePanel number={8} caption="N services integrated directly vs. through Kafka">
+  <DecouplingDiagram client:visible />
+</FigurePanel>
+
+## Decoupling services
+
+The most direct use case: replace a web of point-to-point service calls with publish/subscribe
+through topics. A producer publishes once and never needs to know who's listening; new consumers
+can be added later with zero changes to any producer. This also adds a durable buffer between
+services — a consumer that's down for an hour doesn't lose data or block the producer, it just
+resumes from its last committed offset once it's back.
+
+## Log and metrics aggregation
+
+Kafka's original use case at LinkedIn: every service ships logs, metrics, or click events to
+Kafka instead of directly to a monitoring or analytics backend. This decouples the *volume and
+shape* of operational data from any single downstream system's capacity, and lets multiple
+systems (real-time dashboards, long-term storage, alerting) consume the same stream independently.
+
+## Change data capture (CDC)
+
+Tools like Debezium tail a database's write-ahead log or binlog and publish every row-level insert,
+update, and delete as a Kafka record — turning database changes into a stream other services can
+react to, without those services querying the source database directly or the source database
+knowing they exist.
+
+```text
+Postgres WAL  →  Debezium connector  →  Kafka topic "orders.public.orders"  →  downstream consumers
+```
+
+<Callout variant="definition" title="Event sourcing">
+A design where a compacted, partitioned Kafka topic (or an append-only one) *is* the system of
+record for an entity's state — every change is an event appended to the log, and current state is
+derived by replaying events rather than stored as a mutable row. Kafka's combination of durable,
+ordered-per-key storage and compaction makes it a natural fit for this pattern.
+</Callout>
+
+## Stream processing in place
+
+Kafka Streams and ksqlDB let you transform, join, and aggregate topics without standing up a
+separate processing cluster — a Kafka Streams application is just a regular JVM process that reads
+input topics, computes over them (often using local state backed by a compacted changelog topic),
+and writes results to output topics.
+
+```sql
+-- ksqlDB: a continuously-updating materialized view over a stream
+CREATE TABLE orders_per_minute AS
+  SELECT customer_id, COUNT(*) AS order_count
+  FROM orders
+  WINDOW TUMBLING (SIZE 1 MINUTE)
+  GROUP BY customer_id;
+```
+
+<Callout variant="warning" title="Kafka is not a database, even when it's used like one">
+Compacted topics and Kafka Streams' local state stores cover a real range of use cases, but Kafka
+has no secondary indexes, no ad-hoc query language over arbitrary predicates, and reads are
+fundamentally sequential scans from an offset. Reach for Kafka Streams/ksqlDB for continuous,
+known-in-advance computations over a stream — not as a replacement for a queryable database.
+</Callout>
+
+<Callout variant="example" title="A typical production shape">
+A common architecture: services publish domain events to Kafka; a CDC connector mirrors relevant
+database tables into topics; Kafka Streams jobs join and enrich those streams into derived topics;
+and sink connectors (Kafka Connect) land the results in a data warehouse, a search index, and a
+cache — all reading the same underlying events, independently.
+</Callout>

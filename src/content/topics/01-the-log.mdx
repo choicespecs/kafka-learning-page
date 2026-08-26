@@ -1,0 +1,64 @@
+---
+title: "The Log"
+category: "fundamentals"
+order: 1
+summary: "Kafka's core abstraction: a topic is split into partitions, and each partition is an append-only, offset-addressed log."
+tags: ["log", "topics", "partitions", "offsets"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import LogDiagram from "../../components/diagrams/LogDiagram.tsx";
+
+Apache Kafka is a distributed **event streaming platform**: a way to publish, store, and read
+continuous streams of records at very high throughput. Underneath every feature — pub/sub
+messaging, stream processing, event sourcing — sits one simple data structure: the **log**. A
+Kafka **topic** is a named stream of records, and every topic is split into one or more
+**partitions**. Each partition is its own append-only log: new records are written to the tail,
+each gets a sequential ID called an **offset**, and once written a record is never changed in
+place.
+
+<FigurePanel number={1} caption="A topic split into three independent partition logs">
+  <LogDiagram client:visible />
+</FigurePanel>
+
+## Why partitions
+
+A single append-only log would cap a topic's throughput at whatever one disk (and one broker)
+could handle. Splitting a topic into partitions lets Kafka spread both storage and traffic across
+many brokers and many disks — the partition, not the topic, is the unit that gets placed on a
+machine, replicated, and read in parallel.
+
+```text
+Topic "orders" (3 partitions)
+  orders-0: [0][1][2][3][4][5]        ← on broker 1
+  orders-1: [0][1][2][3]              ← on broker 2
+  orders-2: [0][1][2][3][4][5][6]     ← on broker 3
+```
+
+<Callout variant="definition" title="Offsets are per-partition, not per-topic">
+An offset is only meaningful together with its partition — "offset 5" means nothing on its own.
+`orders-0` and `orders-1` both have an offset 5, and they're unrelated records. A consumer tracks
+its position as a `(partition, offset)` pair for every partition it reads.
+</Callout>
+
+## Ordering is local, not global
+
+Because each partition is an independent log, Kafka only guarantees that records within a single
+partition are delivered in the order they were written. There is no ordering guarantee *across*
+partitions of the same topic — two records written to `orders-0` and `orders-1` at the same
+instant could be read in either order relative to each other. This is a deliberate trade: giving
+up global order is what makes horizontal scaling possible in the first place.
+
+<Callout variant="warning" title="This is why keys matter">
+If your application needs every event about a given entity — one user, one order — to be
+processed in order, that entity's events all have to land on the *same* partition. Kafka does
+this by hashing the record's key to pick a partition; see [Partitioning & Ordering](../partitioning-and-ordering/).
+</Callout>
+
+<Callout variant="example" title="Records are never truly deleted on write">
+Consuming a record doesn't remove it — the log doesn't know or care who has read what. Records
+are only removed later, in bulk, by retention or compaction (see
+[Log Storage & Retention](../log-storage-and-retention/)). Any number of independent consumers can
+re-read the same partition from any offset, any number of times.
+</Callout>

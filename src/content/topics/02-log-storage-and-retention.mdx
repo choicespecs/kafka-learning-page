@@ -1,0 +1,69 @@
+---
+title: "Log Storage & Retention"
+category: "architecture-and-storage"
+order: 2
+summary: "How a partition actually lives on disk as segment files, and the two ways Kafka decides what to eventually throw away."
+tags: ["segments", "retention", "compaction", "page-cache", "zero-copy"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import StorageDiagram from "../../components/diagrams/StorageDiagram.tsx";
+
+On disk, a partition isn't one giant file — it's split into **segments**, each an independent
+pair of a log file (the records) and an index file (offset → byte position, for fast seeks).
+Kafka closes the active segment and opens a new one once it hits a size or time limit, and every
+segment boundary is a natural unit for the two things that clean up old data: **retention** and
+**compaction**.
+
+<FigurePanel number={4} caption="Retention vs. compaction on the same partition">
+  <StorageDiagram client:visible />
+</FigurePanel>
+
+## Retention: delete by age or size
+
+The default cleanup policy, `cleanup.policy=delete`, drops entire closed segments once every
+record in them is older than `retention.ms` (or the partition exceeds `retention.bytes`). This is
+coarse and cheap: Kafka never rewrites a segment, it just deletes whole files once they age out —
+appropriate for event streams where old data genuinely stops mattering.
+
+```properties
+# Keep 7 days of data per partition, whichever segment boundary that falls on
+retention.ms=604800000
+```
+
+## Compaction: keep only the latest value per key
+
+`cleanup.policy=compact` instead keeps the **most recent record for every key**, discarding older
+values for keys that were overwritten — no matter how old they are. A background cleaner thread
+merges segments and rewrites them with duplicates removed. The result behaves like a log-backed
+key-value store: a compacted topic never grows unbounded from repeated updates to the same key,
+even without a retention window.
+
+<Callout variant="definition" title="A tombstone deletes a key entirely">
+Writing a record with a `null` value for a key is a **tombstone** — after compaction runs, both
+the tombstone and every prior value for that key are removed, deleting the key from the compacted
+topic entirely (after a configurable grace period, so consumers have a chance to see the
+tombstone itself).
+</Callout>
+
+<Callout variant="example" title="Where compaction shows up in practice">
+Kafka uses a compacted `__consumer_offsets` topic internally to store each group's committed
+offsets — only the latest offset per `(group, partition)` matters. Kafka Streams and ksqlDB use
+compacted topics the same way to back changelog topics for stateful operations.
+</Callout>
+
+## Why reads are fast: the page cache and zero-copy
+
+Kafka deliberately avoids managing its own in-process cache of hot data — it relies on the OS page
+cache instead, and a sequential append-heavy write pattern happens to be exactly what page caches
+and spinning/SSD disks are both good at. Reading a segment back out to a consumer uses a
+**zero-copy** transfer (`sendfile`): bytes move from the page cache straight to the network socket
+without ever being copied into the broker's application memory or crossing the JVM heap.
+
+<Callout variant="warning" title="This is also why disk sizing matters more than RAM sizing">
+Because Kafka leans on the OS page cache rather than a dedicated buffer pool, giving a broker more
+RAM mostly helps by giving the kernel more room to cache recently written segments — there's
+comparatively little tuning to do inside Kafka's own JVM heap for this. Falling behind on disk
+throughput or capacity shows up directly as broker latency.
+</Callout>

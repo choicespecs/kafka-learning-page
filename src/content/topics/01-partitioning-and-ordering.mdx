@@ -1,0 +1,61 @@
+---
+title: "Partitioning & Ordering"
+category: "scaling-and-operations"
+order: 1
+summary: "How a record's key determines its partition — the same choice that gives you per-key ordering can also give you a hot partition."
+tags: ["partitioning", "hotspots", "ordering", "hashing"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import PartitioningDiagram from "../../components/diagrams/PartitioningDiagram.tsx";
+
+When a producer sends a record with a key, the default partitioner hashes that key and uses it to
+pick a partition — the same key always maps to the same partition, for the life of the topic's
+current partition count. This single design choice is what makes per-key ordering possible, and
+it's also the most common source of uneven load across a Kafka cluster.
+
+<FigurePanel number={7} caption="Keyed partitioning vs. round-robin, and the hotspot trade-off">
+  <PartitioningDiagram client:visible />
+</FigurePanel>
+
+## Keying by the entity you need ordered
+
+If a consumer needs to see every event about one order, one user, or one device in the order they
+happened, that entity's ID has to be the record key — Kafka's ordering guarantee is per-partition,
+and keying is the only mechanism that reliably keeps one entity's records together. Get the key
+wrong (or key by something too coarse or too fine) and you either lose ordering or create skew.
+
+```python
+producer.send("orders", key=str(order_id).encode(), value=payload)
+# every event for this order_id lands on the same partition, in send order
+```
+
+<Callout variant="definition" title="Increasing partition count reshuffles key assignment">
+The default partitioner computes `partition = hash(key) % partition_count`. Adding partitions to
+an existing topic changes that formula's result for most existing keys — new records for an old
+key can land on a different partition than that key's older records did, silently breaking the
+ordering guarantee across the topic's history. Partition count is usually chosen up front for this
+reason.
+</Callout>
+
+## When a hot key becomes a hot partition
+
+A key with disproportionate traffic — a viral post's ID, a single large tenant in a multi-tenant
+system — sends disproportionate traffic to one partition, and therefore to one broker and one
+consumer. Because that partition is capped at being read by a single consumer within a group (see
+[Producers & Consumers](../producers-and-consumers/)), a hot key can bottleneck an entire pipeline
+no matter how many partitions or consumers exist elsewhere.
+
+<Callout variant="warning" title="Salting trades ordering for load spread">
+A common mitigation is appending a small random or round-robin suffix to a hot key
+(`user-42#3`) to spread its traffic across several partitions — but this sacrifices strict
+per-key ordering for that key, since its events now land on multiple partitions. Only apply this
+to keys that don't actually need ordering, or design the consumer to reconcile order downstream.
+</Callout>
+
+<Callout variant="example" title="No key at all">
+A record sent with no key is distributed round-robin (or in a sticky-batch pattern, for the modern
+default partitioner) across partitions for maximum spread. This is the right choice whenever
+individual records are independent and no ordering relationship between them matters.
+</Callout>

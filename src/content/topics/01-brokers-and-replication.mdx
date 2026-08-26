@@ -1,0 +1,66 @@
+---
+title: "Brokers & Replication"
+category: "architecture-and-storage"
+order: 1
+summary: "A Kafka cluster is a set of brokers that each own a leader for some partitions and a replica for others — the acks setting decides how safe a write really is."
+tags: ["brokers", "replication", "isr", "acks", "kraft"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import ReplicationDiagram from "../../components/diagrams/ReplicationDiagram.tsx";
+
+A Kafka cluster is a set of servers called **brokers**. Every partition is assigned a
+**replication factor** — typically 3 — meaning it's stored in full on that many brokers. One
+replica is elected **leader**; all reads and writes for that partition go through the leader,
+while the other replicas act as **followers**, continuously fetching new records from the leader
+to stay caught up. Which replicas are close enough to the leader to be considered safe copies is
+tracked as the **in-sync replica set (ISR)**.
+
+<FigurePanel number={3} caption="acks=1 vs. acks=all, on a timeline">
+  <ReplicationDiagram client:visible />
+</FigurePanel>
+
+## The leader/follower split
+
+Because only the leader serves traffic, adding replicas doesn't add read or write throughput for a
+single partition the way it might in a system with leaderless replication — it adds fault
+tolerance. If the broker holding the leader dies, one of the followers in the ISR is promoted to
+leader, and the partition keeps serving traffic with at most a brief unavailability window.
+
+```properties
+# Producer config: block until every in-sync replica has the record
+acks=all
+# Broker/topic config: leader requires at least 2 replicas (including itself) in the ISR to accept a write
+min.insync.replicas=2
+```
+
+<Callout variant="definition" title="The ISR shrinks under stress">
+A follower is removed from the ISR if it falls too far behind the leader (`replica.lag.time.max.ms`)
+— a slow disk, a GC pause, or a network blip is enough. A shrunk ISR means fewer copies are
+required for `acks=all` to succeed, which is exactly the failure mode `min.insync.replicas`
+guards against: if the ISR shrinks below that number, the leader rejects writes rather than
+silently accepting less durability than configured.
+</Callout>
+
+<Callout variant="warning" title="acks=all is not the same as waiting for every replica">
+`acks=all` waits for every replica currently in the ISR — not every replica the partition is
+configured to have. If two of three replicas have fallen out of the ISR, `acks=all` only waits for
+the one that's left, unless `min.insync.replicas` is set to enforce a floor.
+</Callout>
+
+## Who decides who's leader
+
+Someone has to track partition-to-broker assignment, ISR membership, and leader election across
+the whole cluster — that's the job of the **controller**, one broker elected to run cluster
+metadata. Kafka originally delegated this coordination to **ZooKeeper**, a separate distributed
+system. Modern Kafka (KIP-500, the **KRaft** mode) replaced that dependency with a built-in Raft
+consensus layer run by the brokers themselves, removing an entire external system from every
+Kafka deployment.
+
+<Callout variant="example" title="Why this mattered operationally">
+Running ZooKeeper meant operating, securing, and scaling a second distributed system just to run
+Kafka. KRaft folds that consensus into Kafka's own metadata topic, simplifying deployment and
+raising the practical ceiling on how many partitions a cluster can host — ZooKeeper's per-znode
+model didn't scale cleanly to clusters with hundreds of thousands of partitions.
+</Callout>

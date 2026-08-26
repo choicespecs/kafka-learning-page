@@ -1,0 +1,73 @@
+---
+title: "Delivery Semantics"
+category: "delivery-and-consistency"
+order: 1
+summary: "At-most-once, at-least-once, and exactly-once aren't properties of Kafka itself — they're a choice made in how a consumer processes and commits."
+tags: ["delivery-semantics", "idempotent-producer", "transactions", "exactly-once"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import DeliverySemanticsDiagram from "../../components/diagrams/DeliverySemanticsDiagram.tsx";
+
+Kafka doesn't have one fixed delivery guarantee — it offers building blocks, and which semantic
+you actually get depends on the order a consumer does two things in: **process the message** and
+**commit the offset**. All three classic delivery semantics come from picking that order (or
+making both atomic).
+
+<FigurePanel number={5} caption="What a crash does to each delivery semantic">
+  <DeliverySemanticsDiagram client:visible />
+</FigurePanel>
+
+## At-most-once and at-least-once are both easy to get by accident
+
+Commit-before-process gives **at-most-once**: fast, but any crash between the commit and the
+processing drops a message with no retry, because Kafka already thinks it's been handled.
+Process-before-commit gives **at-least-once**, the far more common default: a crash after
+processing but before the commit means the same message gets redelivered and reprocessed after
+restart. At-least-once is safe from data loss, but only if downstream processing is
+**idempotent** — safe to apply twice.
+
+```python
+for record in consumer:
+    write_to_database(record.value)   # process first
+    consumer.commit()                  # then commit — a crash here means reprocessing, not loss
+```
+
+<Callout variant="definition" title="Idempotent producer ≠ idempotent consumer">
+The **idempotent producer** (`enable.idempotence=true`) solves a narrower problem: it prevents a
+producer's own network retries from creating *duplicate* records on the broker, by tagging each
+batch with a sequence number the broker deduplicates. It says nothing about whether your consumer
+processes a given message more than once — that's a separate guarantee, described below.
+</Callout>
+
+## Exactly-once via transactions
+
+Kafka's **transactional API** lets a consume-transform-produce application commit its output
+records and its input offsets as a single atomic unit — either both happen or neither does. Combined
+with the idempotent producer, this closes the gap: a crash mid-transaction leaves nothing partially
+applied, so downstream consumers reading with `isolation.level=read_committed` never see a
+half-finished transaction.
+
+```properties
+# Producer: participate in a transaction
+transactional.id=order-enricher-1
+enable.idempotence=true
+
+# Downstream consumer: only see committed transactional writes
+isolation.level=read_committed
+```
+
+<Callout variant="warning" title="Exactly-once is scoped to Kafka">
+This guarantee holds for reading from Kafka and writing back to Kafka. The moment a side effect
+leaves that boundary — an HTTP call, a write to an external database without its own
+transactional link to Kafka's offsets — you're back to at-least-once for that side effect, and
+need idempotency there too.
+</Callout>
+
+<Callout variant="example" title="Kafka Streams gets this for free">
+Kafka Streams applications can set `processing.guarantee=exactly_once_v2` and get transactional
+consume-process-produce for free across the whole topology, without hand-writing the transaction
+boundaries — one reason stream processing frameworks built on Kafka are attractive over rolling
+your own consumer loop.
+</Callout>
